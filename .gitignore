@@ -1,0 +1,19 @@
+# collector has its own repo
+telemetry-logger/
+
+# models, checkpoints, datasets (too big for git)
+source-model/unixcoder_*/
+*.safetensors
+*.bin
+*.pt
+*.pkl
+*.arrow
+
+# secrets and student data
+.env
+**/.env
+*.jsonl
+
+# generated
+__pycache__/
+.pytest_cache/
