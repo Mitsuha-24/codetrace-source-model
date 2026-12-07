@@ -1,12 +1,17 @@
 """predictor.py: source-code classifier inference (FR-28, FR-29, FR-31)."""
 import os, re
+import joblib
+import numpy as np
+import pandas as pd
 import torch
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
 MODEL_DIR     = os.environ.get("CODETRACE_MODEL_DIR", "./unixcoder_full")
 MODEL_VERSION = os.environ.get("CODETRACE_MODEL_VERSION", "unixcoder-full-v1")
 DEVICE        = os.environ.get("CODETRACE_DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
-THRESHOLD     = float(os.environ.get("CODETRACE_THRESHOLD", "0.5"))
+THRESHOLD     = float(os.environ.get("CODETRACE_THRESHOLD", "0.5"))   # neural-only fallback
+FUSION_PATH   = os.environ.get("CODETRACE_FUSION", "./fusion.joblib")
+STATIC_PATH   = os.environ.get("CODETRACE_STATIC", "./static_model.joblib")
 MAXLEN        = 256
 AI_LABEL      = 1            # label 1 = AI-generated in AICD-Bench T1 (checked on samples)
 SUPPORTED     = {"python", "java", "c/c++"}
@@ -14,36 +19,6 @@ SUPPORTED     = {"python", "java", "c/c++"}
 # ---------- preprocessing: must match what the model was trained on ----------
 FENCE_START = re.compile(r"^\s*(```[a-zA-Z]*|python)\s*\n", re.IGNORECASE)
 FENCE_END   = re.compile(r"\n\s*```\s*$")
-
-import joblib, numpy as np, pandas as pd
-#from static_features import extract_vector
-
-FUSION_PATH = os.environ.get("CODETRACE_FUSION", "./fusion.joblib")
-STATIC_PATH = os.environ.get("CODETRACE_STATIC", "./static_model.joblib")
-_fusion = _static = None
-
-def _load_fusion():
-    global _fusion, _static
-    if _fusion is None and os.path.exists(FUSION_PATH):
-        _fusion = joblib.load(FUSION_PATH)
-        _static = joblib.load(STATIC_PATH)["model"]
-    return _fusion, _static
-
-def _logit(p, eps=1e-6):
-    p = min(max(p, eps), 1 - eps)
-    return float(np.log(p / (1 - p)))
-
-def fused_risk(n, lang, p_neural):
-    """(risk, p_static) or None. risk >= 0.5 means 'flagged' at the calibrated FPR point."""
-    from static_features import extract_vector
-    fusion, static = _load_fusion()
-    if fusion is None or lang not in fusion["languages"]:
-        return None
-    p_static = float(static.predict_proba(np.array([extract_vector(n, lang)], dtype=float))[0, 1])
-    row = {"z_n": _logit(p_neural), "z_s": _logit(p_static)}
-    row.update({f"lang_{l}": int(l == lang) for l in fusion["languages"]})
-    d = float(fusion["lr"].decision_function(pd.DataFrame([row])[fusion["features"]])[0])
-    return float(1 / (1 + np.exp(-(d - fusion["threshold"])))), p_static
 
 def normalize(code: str) -> str:
     code = code.replace("\r\n", "\n").replace("\r", "\n")
@@ -64,7 +39,7 @@ def guess_lang(c: str) -> str:   # crude heuristic, for reporting/warnings only
     if re.search(r"^\s*def \w+\(.*\):", c, re.M) or "print(" in c or "input()" in c: return "python"
     return "other"
 
-# ---------- model loading (lazy, once) ----------
+# ---------- neural model loading (lazy, once) ----------
 _tok = _model = None
 def _load():
     global _tok, _model
@@ -72,6 +47,31 @@ def _load():
         _tok = AutoTokenizer.from_pretrained(MODEL_DIR)
         _model = AutoModelForSequenceClassification.from_pretrained(MODEL_DIR).to(DEVICE).eval()
     return _tok, _model
+
+# ---------- fusion (neural + static surrogate, calibrated threshold) ----------
+_fusion = _static = None
+def _load_fusion():
+    global _fusion, _static
+    if _fusion is None and os.path.exists(FUSION_PATH):
+        _fusion = joblib.load(FUSION_PATH)
+        _static = joblib.load(STATIC_PATH)["model"]
+    return _fusion, _static
+
+def _logit(p, eps=1e-6):
+    p = min(max(p, eps), 1 - eps)
+    return float(np.log(p / (1 - p)))
+
+def fused_risk(n, lang, p_neural):
+    """(risk, p_static) or None. risk >= 0.5 means 'flagged' at the calibrated FPR point."""
+    from static_features import extract_vector      # lazy import: avoids circular import
+    fusion, static = _load_fusion()
+    if fusion is None or lang not in fusion["languages"]:
+        return None
+    p_static = float(static.predict_proba(np.array([extract_vector(n, lang)], dtype=float))[0, 1])
+    row = {"z_n": _logit(p_neural), "z_s": _logit(p_static)}
+    row.update({f"lang_{l}": int(l == lang) for l in fusion["languages"]})
+    d = float(fusion["lr"].decision_function(pd.DataFrame([row])[fusion["features"]])[0])
+    return float(1 / (1 + np.exp(-(d - fusion["threshold"])))), p_static
 
 # ---------- inference ----------
 def predict_many(codes, batch_size=16):
@@ -98,6 +98,7 @@ def predict_many(codes, batch_size=16):
             else:                                   # unsupported language or no fusion file
                 risk, p_static = p, None
                 is_ai = p >= THRESHOLD
+
             n_tokens = len(tok(n, truncation=False)["input_ids"])
             warnings = []
             if len(n.strip().split("\n")) < 5 or len(n) < 80:
@@ -106,8 +107,19 @@ def predict_many(codes, batch_size=16):
                 warnings.append(f"Language '{lang}' is outside the training set (Python/Java/C++).")
             if n_tokens > MAXLEN:
                 warnings.append(f"Only the first {MAXLEN} tokens were analysed.")
+
+            if not fused:
+                verdict = "Inconclusive: no calibrated score for this language"
+            elif risk >= 0.5:
+                verdict = "Flagged: likely AI-generated"
+            elif risk >= 0.25:
+                verdict = "Inconclusive: some AI indicators"
+            else:
+                verdict = "Not flagged"
+
             results.append({
                 "label": "AI-generated" if is_ai else "Human-written",
+                "verdict": verdict,
                 "confidence": round(risk if is_ai else 1 - risk, 4),
                 "risk_score": round(risk, 4),
                 "neural_score": round(p, 4),
